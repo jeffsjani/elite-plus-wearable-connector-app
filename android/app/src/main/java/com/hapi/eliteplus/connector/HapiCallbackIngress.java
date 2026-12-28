@@ -23,7 +23,7 @@ final class HapiCallbackIngress {
     private static final String PREFIX="com.hapi.eliteplus.HAPI_STAGING_CALLBACK_";
     private static final String CLIENT="eliteplus-android-staging", ALIAS="hapi.staging.callback.v1";
     private static HapiNativeCallback.Code pending;
-    private static String callback(Context c){
+    static String callback(Context c){
         if(Build.VERSION.SDK_INT<26)return null;
         try{
             Bundle b=c.getPackageManager().getApplicationInfo(c.getPackageName(),PackageManager.GET_META_DATA).metaData;

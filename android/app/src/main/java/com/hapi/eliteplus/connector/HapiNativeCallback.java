@@ -48,7 +48,7 @@ final class HapiNativeCallback {
             }
             String code=fields.get("code"),state=fields.get("state");
             if(state==null||!MessageDigest.isEqual(state.getBytes(StandardCharsets.UTF_8),a.state.getBytes(StandardCharsets.UTF_8))||
-               code==null||!code.matches("[A-Za-z0-9._~-]{16,512}")||(fields.containsKey("iss")&&!"https://id.hapiinc.com".equals(fields.get("iss"))))return null;
+               code==null||!code.matches("[A-Za-z0-9._~-]{16,512}")||(fields.containsKey("iss")&&!"https://id-staging.hapiinc.com".equals(fields.get("iss"))))return null;
             return new Code(code,a);
         }catch(Exception e){return null;}
     }

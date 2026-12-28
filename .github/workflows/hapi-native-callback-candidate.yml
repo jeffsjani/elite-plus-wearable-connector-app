@@ -1,11 +1,11 @@
-name: HAPI Android callback source certification
+name: HAPI Android SDK and callback source certification
 on:
   push:
     branches: ['candidate/hapi-native-callback-20261228']
 permissions:
   contents: read
 jobs:
-  callback-core:
+  callback-sdk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,3 +14,10 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: javac -d /tmp/hapi-callback android/app/src/main/java/com/hapi/eliteplus/connector/HapiNativeCallback.java certification/native/AndroidCallbackTest.java && java -cp /tmp/hapi-callback com.hapi.eliteplus.connector.AndroidCallbackTest
+      - run: mvn -q dependency:get -Dartifact=org.json:json:20240303
+      - run: |
+          JSON_JAR="$HOME/.m2/repository/org/json/json/20240303/json-20240303.jar"
+          mkdir -p /tmp/hapi-sdk
+          javac --release 8 -cp "$JSON_JAR" -d /tmp/hapi-sdk android/hapi-sdk/src/main/java/com/hapi/sdk/HapiMobileSDK.java android/hapi-sdk/src/test/java/com/hapi/sdk/SDKTest.java
+          java -cp "/tmp/hapi-sdk:$JSON_JAR" com.hapi.sdk.SDKTest android/hapi-sdk/src/test/resources/vectors.json
+          jar cf /tmp/hapi-mobile-sdk-staging.jar -C /tmp/hapi-sdk com/hapi/sdk/HapiMobileSDK.class

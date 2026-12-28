@@ -1,0 +1,4 @@
+plugins { id 'java-library' }
+java { sourceCompatibility = JavaVersion.VERSION_1_8; targetCompatibility = JavaVersion.VERSION_1_8 }
+repositories { mavenCentral() }
+dependencies { compileOnly 'org.json:json:20240303'; testImplementation 'org.json:json:20240303' }

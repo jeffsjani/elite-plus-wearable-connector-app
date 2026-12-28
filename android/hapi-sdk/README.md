@@ -1,0 +1,3 @@
+# HAPI native mobile SDK (staging candidate)
+
+Java library interoperable with Kotlin; Android 26+ (app ingress checks OS). Generates PKCE authorization request, exchanges public authorization code with no client secret, validates RS256 using pinned staging origin JWKS and verifies intended subject, nonce, audience and issuer. Native-only app adapter consumes secure pending callback once. No existing login/wearable state changes, no JS bridge, no refresh activation, no signed build or production activation. JDK CI exercises a signed fixture and request contracts. The Gradle library is reusable by Android apps, but each app needs its own verified callback/client registration.
