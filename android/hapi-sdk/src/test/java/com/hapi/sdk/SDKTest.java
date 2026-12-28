@@ -19,7 +19,7 @@ public final class SDKTest {
   check(HapiMobileSDK.verifyIDToken(cases.getString("valid"),jwks,p,nonce,subject,now)==now+300);
   for(String label:cases.keySet()){if(label.equals("valid"))continue;boolean denied=false;try{HapiMobileSDK.verifyIDToken(cases.getString(label),jwks,p,nonce,subject,now);}catch(Exception e){denied=true;}check(denied);}
   HapiMobileSDK.VerifiedSession session=HapiMobileSDK.exchange(p,a,"abcdefghijklmnop",subject,now,(url,method,body)->{
-   if(url.getPath().equals("/token")){check(method.equals("POST"));String form=new String(body,StandardCharsets.UTF_8);check(form.contains("code_verifier=")&&!form.contains("client_secret"));return new HapiMobileSDK.Response(200,new JSONObject().put("token_type","Bearer").put("access_token","fixture-only").put("id_token",cases.getString("valid")).put("expires_in",300).put("refresh_token","hrt_"+"a".repeat(43)).toString().getBytes(StandardCharsets.UTF_8));}
+   if(url.getPath().equals("/token")){check(method.equals("POST"));String form=new String(body,StandardCharsets.UTF_8);check(form.contains("code_verifier=")&&!form.contains("client_secret"));return new HapiMobileSDK.Response(200,new JSONObject().put("token_type","Bearer").put("access_token","fixture-only").put("id_token",cases.getString("valid")).put("expires_in",300).put("refresh_token","hrt_"+"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa").toString().getBytes(StandardCharsets.UTF_8));}
    check(url.toString().equals(HapiMobileSDK.ISSUER+"/jwks"));return new HapiMobileSDK.Response(200,jwks);
   });check(session.subject.equals(subject)&&session.expiresAt==now+300);
   HapiMobileSDK.Binding binding=new HapiMobileSDK.Binding(p,subject,"device_fixture_001");
@@ -30,7 +30,7 @@ public final class SDKTest {
   HapiMobileSDK.SessionRecord next=manager.renew(now+10,(url,method,body,bearer)->{
    if(url.getPath().equals("/userinfo"))return userInfo.send(url,method,body,bearer);
    check(store.record.requiresReauthentication()&&bearer==null&&new String(body,StandardCharsets.UTF_8).contains("grant_type=refresh_token"));
-   return response(new JSONObject().put("token_type","Bearer").put("access_token","new-access").put("refresh_token","hrt_"+"b".repeat(43)).put("expires_in",300).put("scope","openid profile email"));
+   return response(new JSONObject().put("token_type","Bearer").put("access_token","new-access").put("refresh_token","hrt_"+"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").put("expires_in",300).put("scope","openid profile email"));
   });check(next.accessToken.equals("new-access")&&!next.requiresReauthentication());
   boolean failed=false;try{manager.renew(now+20,(u,m,d,bearer)->{throw new java.io.IOException("timeout");});}catch(Exception e){failed=true;}check(failed&&store.record.requiresReauthentication());
   HapiMobileSDK.SessionManager restarted=new HapiMobileSDK.SessionManager(binding,store);failed=false;
