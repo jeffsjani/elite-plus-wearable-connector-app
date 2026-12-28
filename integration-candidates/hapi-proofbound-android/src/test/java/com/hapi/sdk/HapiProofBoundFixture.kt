@@ -74,4 +74,68 @@ class HapiProofBoundFixture{
         assertTrue(runCatching{m.renew(now+10)}.isFailure);assertEquals(2,rotations);assertEquals(2,ingests)
         m.clearLocalSession();assertNull(store.r)
     }
+
+    private class JournalStore:HapiHealthJournal.Store{
+        var state:ByteArray?=null
+        var fail=false
+        override fun read()=state?.copyOf()
+        override fun replace(expected:ByteArray?,next:ByteArray){
+            check(!fail);check(if(expected==null)state==null else state?.contentEquals(expected)==true)
+            state=next.copyOf()
+        }
+    }
+    @Test fun persistentHealthJournalAndExpiredTokenFixture(){
+        val v=JSONObject(javaClass.classLoader!!.getResourceAsStream("vectors.json")!!.bufferedReader().use{it.readText()})
+        val now=v.getLong("now");val member=v.getString("subject");val key=Key();val proof=HapiProofBoundSDK.Proof(key)
+        val p=HapiProofBoundSDK.Profile("eliteplus-device-android-staging",HapiProofBoundSDK.ELITE_CALLBACK,true)
+        val a=HapiMobileSDK.Attempt(v.getString("state"),v.getString("nonce"),v.getString("verifier"),v.getString("challenge"),now)
+        val access="fixture-health-session";val stream="StepsRecord";val token="fake-native-changes-token-not-for-network"
+        val journal=JournalStore()
+        val ids=mutableSetOf<String>();val batches=mutableMapOf<String,ByteArray>()
+        var sends=0;var reject=false;var wrongStatus=false;var lastNext:String?=null
+        val transport=HapiProofBoundSDK.Transport{path,method,headers,body->
+            fun response(j:JSONObject)=HapiProofBoundSDK.Response(200,j.toString().toByteArray())
+            when(path){
+                "/jwks"->response(v.getJSONObject("jwks"))
+                "/token"->response(JSONObject().put("token_type","DPoP").put("access_token",access).put("refresh_token","hrt_"+"c".repeat(43)).put("id_token",v.getString("android")).put("expires_in",300))
+                "/userinfo"->response(JSONObject().put("sub",member))
+                else->{
+                    assertTrue(ids.add(checkProof(path,method,headers,key,access)))
+                    val bytes=body!!;assertFalse(String(bytes).contains("fake-native-changes-token"))
+                    val wire=JSONObject(String(bytes));assertEquals(stream,wire.getString("stream"));val bid=wire.getString("batchId")
+                    val prev=batches.putIfAbsent(bid,bytes.copyOf());if(prev!=null)assertArrayEquals(prev,bytes)
+                    else if(lastNext==null)assertTrue(wire.isNull("prior"))
+                    else assertEquals(lastNext,wire.getString("prior"))
+                    sends++;val mode=wire.getString("mode")
+                    if(reject){reject=false;HapiProofBoundSDK.Response(403,ByteArray(0))}
+                    else if(wrongStatus){wrongStatus=false;response(JSONObject().put("status","accepted").put("duplicate",false))}
+                    else{
+                        if(mode=="expired"){assertTrue(wire.isNull("next"));assertEquals(0,wire.getJSONArray("upsertions").length())}
+                        else {lastNext=wire.getString("next");assertEquals(43,lastNext!!.length)}
+                        response(JSONObject().put("status",if(mode=="expired")"resnapshot_required" else "accepted").put("duplicate",prev!=null))
+                    }
+                }
+            }
+        }
+        val manager=HapiProofBoundSDK.Manager(p,member,proof,Store(),transport);manager.exchange(a,"abcdefghijklmnop",now)
+        val j=HapiHealthJournal.Stream(p,member,proof,stream,journal)
+        j.stage(token,emptyList(),emptyList());assertNull(j.committedCursor().nativeToken);assertTrue(j.hasPending())
+        assertTrue(runCatching{j.stage("other",emptyList(),emptyList())}.isFailure)
+        val wrong=HapiProofBoundSDK.Manager(p,"other-fixture-member",proof,Store(),transport)
+        assertTrue(runCatching{j.deliver(wrong,now+1)}.isFailure);assertEquals(0,sends)
+        reject=true;assertTrue(runCatching{j.deliver(manager,now+2)}.isFailure);assertNull(j.committedCursor().nativeToken)
+        journal.fail=true;assertTrue(runCatching{j.deliver(manager,now+3)}.isFailure);journal.fail=false;assertTrue(j.hasPending())
+        val resumed=HapiHealthJournal.Stream(p,member,proof,stream,journal)
+        resumed.deliver(manager,now+4);assertEquals(token,resumed.committedCursor().nativeToken);assertFalse(resumed.hasPending())
+        resumed.stage(null,emptyList(),emptyList(),expired=true)
+        wrongStatus=true;assertTrue(runCatching{resumed.deliver(manager,now+5)}.isFailure);assertFalse(resumed.committedCursor().needsResnapshot)
+        resumed.deliver(manager,now+6);assertTrue(resumed.committedCursor().needsResnapshot);assertEquals(token,resumed.committedCursor().nativeToken)
+        resumed.stage(token+"-next",emptyList(),emptyList());resumed.deliver(manager,now+7)
+        assertFalse(resumed.committedCursor().needsResnapshot);assertEquals(token+"-next",resumed.committedCursor().nativeToken)
+        assertEquals(3,batches.size);assertEquals(6,sends);assertEquals(sends,ids.size)
+        assertTrue(runCatching{resumed.retireAfterFence(false)}.isFailure);resumed.retireAfterFence(true)
+        val relaunched=HapiHealthJournal.Stream(p,member,proof,stream,journal)
+        assertTrue(runCatching{relaunched.committedCursor()}.isFailure);assertTrue(runCatching{relaunched.stage("new",emptyList(),emptyList())}.isFailure)
+        assertFalse(String(journal.state!!).contains("fake-native-changes-token"))
+    }
 }

@@ -109,6 +109,9 @@ object HapiProofBoundSDK {
             }
         }
     }
+    internal fun journalScope(profile:Profile,member:String,proof:Proof):String {
+        check(subject(member));return sha(utf("hapi-health-outbox-v1|"+profile.core.client+"|"+member+"|"+proof.thumbprint))
+    }
     class Session internal constructor(internal val client:String,internal val subject:String,internal val thumb:String,
                   internal val access:String,internal val refresh:String?,internal val expires:Long) {
         val requiresReauthentication get()=refresh==null
@@ -198,6 +201,9 @@ object HapiProofBoundSDK {
             val r=current();check(r.refresh!=null&&r.expires>now)
             val resp=request("/health/v1/ingest","POST",r.access,batch,false,now);val status=text(resp,"status")
             check(status in setOf("accepted","resnapshot_required")&&resp.get("duplicate") is Boolean);return status
+        }
+        @Synchronized internal fun ingestJournal(scope:String,batch:ByteArray,now:Long):String {
+            check(scope==journalScope(profile,expectedSubject,proof));return ingest(batch,now)
         }
         @Synchronized fun clearLocalSession()=store.remove()
         @Synchronized fun requiresReauthentication()=current().requiresReauthentication
