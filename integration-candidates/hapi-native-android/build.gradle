@@ -1,0 +1,27 @@
+plugins {
+    id 'com.android.library' version '8.13.0'
+    id 'org.jetbrains.kotlin.android' version '2.2.21'
+}
+android {
+    namespace 'com.hapi.sdk.candidate'
+    compileSdk 36
+    defaultConfig { minSdk 24 }
+    sourceSets {
+        main {
+            manifest.srcFile 'src/main/AndroidManifest.xml'
+            java.srcDirs = ['.']
+            java.include 'HapiNativeAuthorization.kt'
+        }
+        test.java.srcDirs = ['src/test/java']
+    }
+    testOptions { unitTests.includeAndroidResources = true }
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+    kotlinOptions { jvmTarget = '21' }
+}
+dependencies {
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
+}
