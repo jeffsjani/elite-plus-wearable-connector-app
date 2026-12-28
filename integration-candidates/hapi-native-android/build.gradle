@@ -9,8 +9,6 @@ android {
     sourceSets {
         main {
             manifest.srcFile 'src/main/AndroidManifest.xml'
-            java.srcDirs = ['.']
-            java.include 'HapiNativeAuthorization.kt'
         }
         test.java.srcDirs = ['src/test/java']
     }
