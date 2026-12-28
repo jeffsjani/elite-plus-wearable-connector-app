@@ -1,0 +1,22 @@
+name: HAPI Android standalone SDK compile and fixture
+on:
+  push:
+    branches: ["candidate/hapi-native-sdk-20261228"]
+permissions:
+  contents: read
+jobs:
+  standalone-sdk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0"
+          bash android/gradlew -p integration-candidates/hapi-native-android testDebugUnitTest --no-daemon
