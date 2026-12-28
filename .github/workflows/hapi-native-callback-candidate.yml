@@ -1,0 +1,16 @@
+name: HAPI Android callback source certification
+on:
+  push:
+    branches: ['candidate/hapi-native-callback-20261228']
+permissions:
+  contents: read
+jobs:
+  callback-core:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: javac -d /tmp/hapi-callback android/app/src/main/java/com/hapi/eliteplus/connector/HapiNativeCallback.java certification/native/AndroidCallbackTest.java && java -cp /tmp/hapi-callback com.hapi.eliteplus.connector.AndroidCallbackTest

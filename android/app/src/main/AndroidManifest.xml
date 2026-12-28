@@ -37,6 +37,8 @@
         android:supportsRtl="true"
         android:theme="@style/AppTheme">
 
+        <meta-data android:name="com.hapi.eliteplus.HAPI_STAGING_CALLBACK_ENABLED" android:value="false"/>
+
         <activity android:name=".HealthConnectRationaleActivity" android:exported="true">
             <intent-filter>
                 <action android:name="androidx.health.ACTION_SHOW_PERMISSIONS_RATIONALE" />
