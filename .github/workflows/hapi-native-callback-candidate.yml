@@ -17,7 +17,13 @@ jobs:
       - run: mvn -q dependency:get -Dartifact=org.json:json:20240303
       - run: |
           JSON_JAR="$HOME/.m2/repository/org/json/json/20240303/json-20240303.jar"
-          mkdir -p /tmp/hapi-sdk
-          javac --release 8 -cp "$JSON_JAR" -d /tmp/hapi-sdk android/hapi-sdk/src/main/java/com/hapi/sdk/HapiMobileSDK.java android/hapi-sdk/src/test/java/com/hapi/sdk/SDKTest.java
-          java -cp "/tmp/hapi-sdk:$JSON_JAR" com.hapi.sdk.SDKTest android/hapi-sdk/src/test/resources/vectors.json
-          jar cf /tmp/hapi-mobile-sdk-staging.jar -C /tmp/hapi-sdk com/hapi/sdk/HapiMobileSDK.class
+          mkdir -p /tmp/hapi-sdk-main /tmp/hapi-sdk-test
+          javac --release 8 -cp "$JSON_JAR" -d /tmp/hapi-sdk-main android/hapi-sdk/src/main/java/com/hapi/sdk/HapiMobileSDK.java
+          javac --release 8 -cp "/tmp/hapi-sdk-main:$JSON_JAR" -d /tmp/hapi-sdk-test android/hapi-sdk/src/test/java/com/hapi/sdk/SDKTest.java
+          jar cf /tmp/hapi-mobile-sdk-staging.jar -C /tmp/hapi-sdk-main .
+          java -cp "/tmp/hapi-mobile-sdk-staging.jar:/tmp/hapi-sdk-test:$JSON_JAR" com.hapi.sdk.SDKTest android/hapi-sdk/src/test/resources/vectors.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: hapi-mobile-sdk-staging
+          path: /tmp/hapi-mobile-sdk-staging.jar
+          retention-days: 30
