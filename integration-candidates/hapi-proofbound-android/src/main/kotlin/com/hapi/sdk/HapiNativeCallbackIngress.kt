@@ -56,9 +56,10 @@ object HapiNativeCallbackIngress {
      * For unrelated intents, return false and do not mutate anything.
      */
     @JvmStatic fun consume(incoming: Intent?, router: Router?): Boolean {
-        if (incoming == null || incoming.action != Intent.ACTION_VIEW) return false
+        if (incoming == null) return false
         val uri = incoming.data ?: return false
         if (!isReserved(uri)) return false
+        val browserEvent = incoming.action == Intent.ACTION_VIEW
         val raw = uri.toString()
         incoming.setDataAndType(null, null)
         incoming.clipData = null
@@ -66,7 +67,8 @@ object HapiNativeCallbackIngress {
         incoming.selector = null
         incoming.action = Intent.ACTION_MAIN
         incoming.categories?.toList()?.forEach { incoming.removeCategory(it) }
-        router?.dispatch(raw)
+        // Wrong-action explicit Intents with a reserved URI are swallowed but cannot exchange.
+        if (browserEvent) router?.dispatch(raw)
         return true
     }
 }

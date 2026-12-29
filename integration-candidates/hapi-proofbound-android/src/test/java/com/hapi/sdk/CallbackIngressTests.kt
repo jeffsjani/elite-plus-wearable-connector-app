@@ -61,6 +61,9 @@ class CallbackIngressTests {
         val intent=link(HapiProofBoundSDK.ELITE_CALLBACK+"?code=bad")
         assertTrue(HapiNativeCallbackIngress.consume(intent,router))
         assertNull(intent.data);assertEquals(listOf(HapiNativeCallbackIngress.Outcome.UNAVAILABLE),results)
+        val unexpected = Intent(Intent.ACTION_MAIN, Uri.parse(HapiProofBoundSDK.ELITE_CALLBACK+"?code=bad"))
+        assertTrue(HapiNativeCallbackIngress.consume(unexpected,router));assertNull(unexpected.data)
+        assertEquals(listOf(HapiNativeCallbackIngress.Outcome.UNAVAILABLE),results)
     }
     @Test fun coldJournalRestoreAndWarmReplayUseSingleProofBoundExchange() {
         val proof=HapiProofBoundSDK.Proof(Key())
