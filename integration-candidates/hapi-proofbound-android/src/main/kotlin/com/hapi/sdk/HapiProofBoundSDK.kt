@@ -22,7 +22,7 @@ import org.json.JSONObject
 /** Isolated staging module. No production endpoints, WebView tokens or existing wearable credentials. */
 object HapiProofBoundSDK {
     const val ISSUER = "https://id-staging.hapiinc.com"
-    const val ELITE_CALLBACK = "$ISSUER/native/eliteplus/android/callback"
+    const val ELITE_CALLBACK = "https://native-id-staging.hapiinc.com/native/eliteplus/android/callback"
     private val random=SecureRandom()
     private fun b64(data:ByteArray)=Base64.encodeToString(data,Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
     private fun sha(data:ByteArray)=b64(MessageDigest.getInstance("SHA-256").digest(data))
@@ -201,6 +201,10 @@ object HapiProofBoundSDK {
             val r=current();check(r.refresh!=null&&r.expires>now)
             val resp=request("/health/v1/ingest","POST",r.access,batch,false,now);val status=text(resp,"status")
             check(status in setOf("accepted","resnapshot_required")&&resp.get("duplicate") is Boolean);return status
+        }
+        @Synchronized internal fun acceptsJournal(scope:String)=scope==journalScope(profile,expectedSubject,proof)
+        @Synchronized internal fun exchangeJournal(scope:String,a:HapiMobileSDK.Attempt,code:String,now:Long){
+            check(acceptsJournal(scope));exchange(a,code,now)
         }
         @Synchronized internal fun ingestJournal(scope:String,batch:ByteArray,now:Long):String {
             check(scope==journalScope(profile,expectedSubject,proof));return ingest(batch,now)

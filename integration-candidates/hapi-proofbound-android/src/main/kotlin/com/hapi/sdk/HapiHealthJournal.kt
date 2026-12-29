@@ -35,8 +35,8 @@ object HapiHealthJournal {
     interface Store {fun read():ByteArray?;fun replace(expected:ByteArray?,next:ByteArray)}
     /** AtomicFile + cross-process file lock + AES-GCM in the app's private no-backup directory.
      * Scope and key alias are derived from the exact staged client/member/proof/stream. */
-    class SealedFileStore(context:Context,profile:HapiProofBoundSDK.Profile,member:String,proof:HapiProofBoundSDK.Proof,stream:String):Store{
-        private val id=stateScope(profile,member,proof,stream)
+    class SealedFileStore internal constructor(context:Context,private val id:String):Store{
+        constructor(context:Context,profile:HapiProofBoundSDK.Profile,member:String,proof:HapiProofBoundSDK.Proof,stream:String):this(context,stateScope(profile,member,proof,stream))
         private val alias="hapi.staging.health-outbox.v1."+id
         private val dir=File(context.applicationContext.noBackupFilesDir,"hapi_staging_health_outbox_v1").apply{check(isDirectory||mkdirs())}
         private val file=AtomicFile(File(dir,id+".sealed"))

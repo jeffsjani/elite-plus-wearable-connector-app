@@ -45,6 +45,8 @@ class HapiProofBoundFixture{
         val now=v.getLong("now");val member=v.getString("subject");val key=Key();val proof=HapiProofBoundSDK.Proof(key);val store=Store()
         val p=HapiProofBoundSDK.Profile("eliteplus-device-android-staging",HapiProofBoundSDK.ELITE_CALLBACK,true)
         assertTrue(runCatching{HapiProofBoundSDK.Profile(p.core.client,p.core.callback)}.isFailure)
+        assertTrue(runCatching{HapiProofBoundSDK.Profile(p.core.client,HapiProofBoundSDK.ISSUER+"/native/eliteplus/android/callback",true)}.isFailure)
+        assertEquals("https://id-staging.hapiinc.com",HapiProofBoundSDK.ISSUER);assertEquals("https://native-id-staging.hapiinc.com/native/eliteplus/android/callback",p.core.callback)
         assertTrue(runCatching{proof.make("POST","/token","not-allowed")}.isFailure)
         val a=HapiMobileSDK.Attempt(v.getString("state"),v.getString("nonce"),v.getString("verifier"),v.getString("challenge"),now)
         val ids=mutableSetOf<String>();var rotations=0;var ingests=0;var last:ByteArray?=null;var fail=false
@@ -137,5 +139,32 @@ class HapiProofBoundFixture{
         val relaunched=HapiHealthJournal.Stream(p,member,proof,stream,journal)
         assertTrue(runCatching{relaunched.committedCursor()}.isFailure);assertTrue(runCatching{relaunched.stage("new",emptyList(),emptyList())}.isFailure)
         assertFalse(String(journal.state!!).contains("fake-native-changes-token"))
+    }
+
+    @Test fun durableCallbackHandoffFixture(){
+        val profile=HapiProofBoundSDK.Profile("eliteplus-device-android-staging",HapiProofBoundSDK.ELITE_CALLBACK,true)
+        val member="callback-test-member";val proof=HapiProofBoundSDK.Proof(Key());val journal=JournalStore()
+        val now=1800000000L;val c=HapiNativeCallbackJournal.Coordinator(profile,member,proof,journal)
+        val url=c.begin(now);val state=url.query.split("&").first{it.startsWith("state=")}.substringAfter("=")
+        val code="abcdefghijklmnop";val callback=profile.core.callback+"?code="+code+"&state="+state
+        assertTrue(c.recognizes(callback));assertFalse(c.recognizes("https://id-staging.hapiinc.com/native/eliteplus/android/callback"));assertFalse(c.recognizes("https://wrong.invalid/native/eliteplus/android/callback"));assertEquals("id-staging.hapiinc.com",url.host)
+        assertTrue(runCatching{c.begin(now+1)}.isFailure)
+        var sends=0
+        val transport=HapiProofBoundSDK.Transport{path,method,headers,body->
+            sends++;assertEquals("/token",path);assertTrue(headers.containsKey("DPoP"));HapiProofBoundSDK.Response(503,ByteArray(0))
+        }
+        val manager=HapiProofBoundSDK.Manager(profile,member,proof,Store(),transport)
+        val resumed=HapiNativeCallbackJournal.Coordinator(profile,member,proof,journal)
+        listOf(callback+"&state="+state,callback+"&iss=https%3A%2F%2Fwrong.invalid",callback+"#fragment",
+            profile.core.callback+"?code="+code+"&state=wrong",callback.replace("native-id-staging.hapiinc.com","wrong.invalid"),callback.replace("native-id-staging.hapiinc.com","id-staging.hapiinc.com")).forEach{
+            assertTrue(runCatching{resumed.accept(it,manager,now+2)}.isFailure)
+        }
+        assertEquals(0,sends)
+        journal.fail=true;assertTrue(runCatching{resumed.accept(callback,manager,now+3)}.isFailure);journal.fail=false
+        assertEquals(0,sends)
+        assertTrue(runCatching{resumed.accept(callback,manager,now+4)}.isFailure);assertEquals(1,sends)
+        val after=HapiNativeCallbackJournal.Coordinator(profile,member,proof,journal)
+        assertTrue(runCatching{after.accept(callback,manager,now+5)}.isFailure)
+        assertEquals(1,sends);assertFalse(String(journal.state!!).contains(state))
     }
 }
