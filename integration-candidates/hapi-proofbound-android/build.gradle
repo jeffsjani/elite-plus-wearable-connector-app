@@ -5,7 +5,7 @@ plugins {
 android {
     namespace 'com.hapi.sdk.proofcandidate'
     compileSdk 36
-    defaultConfig { minSdk 24 }
+    defaultConfig { minSdk 26 }
     sourceSets {
         main {
             manifest.srcFile 'src/main/AndroidManifest.xml'
