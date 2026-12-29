@@ -27,9 +27,13 @@ object HapiNativeCallbackJournal {
             a.state.matches(Regex("^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"))&&a.nonce.matches(Regex("^[A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$"))&&
             a.verifier.matches(Regex("^[A-Za-z0-9._~-]{43,128}$"))&&HapiMobileSDK.challenge(a.verifier)==a.challenge
         private fun save(old:ByteArray?,value:JSONObject)=store.replace(old,value.toString().toByteArray(Charsets.UTF_8))
-        @Synchronized fun begin(now:Long=System.currentTimeMillis()/1000):URL {
+        @Synchronized fun begin(now:Long=System.currentTimeMillis()/1000,manager:HapiProofBoundSDK.Manager?=null):URL {
             check(now>0);val(old,j)=state();check(attempt(j)?.let{!valid(it,now)}?:true)
-            val prepared=HapiMobileSDK.prepare(profile.core,now);val a=prepared.attempt
+            // The alternate test issuer cannot launch a browser until exact discovery is verified.
+            val prepared=if(profile.issuer==HapiProofBoundSDK.Issuer.PUBLIC_TEST_ONLY){
+                check(manager!=null&&manager.acceptsJournal(session));manager.prepare(now)
+            }else HapiMobileSDK.prepare(profile.core,now)
+            val a=prepared.attempt
             j.put("attempt",JSONObject().put("state",a.state).put("nonce",a.nonce).put("verifier",a.verifier).put("challenge",a.challenge).put("created",a.created))
             save(old,j);return prepared.url
         }
@@ -48,7 +52,9 @@ object HapiNativeCallbackJournal {
                 check(k in setOf("code","state","iss")&&!fields.containsKey(k));fields[k]=value
             }
             val code=fields["code"]?:error("missing code")
-            check(fields["state"]==a.state&&code.matches(Regex("^[A-Za-z0-9._~-]{16,512}$"))&&(!fields.containsKey("iss")||fields["iss"]==HapiProofBoundSDK.ISSUER))
+            check(fields["state"]==a.state&&code.matches(Regex("^[A-Za-z0-9._~-]{16,512}$"))&&
+                (if(profile.issuer==HapiProofBoundSDK.Issuer.PUBLIC_TEST_ONLY)fields["iss"]==profile.issuer.origin
+                else !fields.containsKey("iss")||fields["iss"]==profile.issuer.origin))
             j.put("attempt",JSONObject.NULL);save(old,j)
             manager.exchangeJournal(session,a,code,now)
         }

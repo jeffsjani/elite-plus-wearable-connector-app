@@ -12,7 +12,12 @@ import javax.net.ssl.HttpsURLConnection;
 /** Staging-only native public-client SDK. Java library usable from Kotlin. */
 public final class HapiMobileSDK {
  public static final String ISSUER="https://id-staging.hapiinc.com";
- public static final class Profile { public final String client,callback; public Profile(String client,String callback)throws Exception{
+ static final String PUBLIC_TEST_ISSUER="https://hapi-native-test-issuer-public-staging.up.railway.app";
+ public static final class Profile { public final String client,callback; final String issuer; public Profile(String client,String callback)throws Exception{this(client,callback,ISSUER);}
+ Profile(String client,String callback,String issuer)throws Exception{
+  if(!ISSUER.equals(issuer)&&!PUBLIC_TEST_ISSUER.equals(issuer))throw new GeneralSecurityException("issuer");
+  if(PUBLIC_TEST_ISSUER.equals(issuer)&&(!"eliteplus-device-android-staging".equals(client)||!"https://native-id-staging.hapiinc.com/native/eliteplus/android/callback".equals(callback)))throw new GeneralSecurityException("test profile");
+  this.issuer=issuer;
   URI u=new URI(callback);if(client==null||!client.matches("[a-z][a-z0-9-]{2,80}-staging")||!"https".equals(u.getScheme())||u.getHost()==null||u.getRawUserInfo()!=null||u.getPort()!=-1||u.getRawQuery()!=null||u.getRawFragment()!=null||!u.getRawPath().matches("/[A-Za-z0-9/_-]+")||u.getRawPath().contains("//")||u.getRawPath().endsWith("/"))throw new GeneralSecurityException("profile");this.client=client;this.callback=callback;
  }}
  public static final class Attempt { public final String state,nonce,verifier,challenge;public final long created;public Attempt(String state,String nonce,String verifier,String challenge,long created){this.state=state;this.nonce=nonce;this.verifier=verifier;this.challenge=challenge;this.created=created;} }
@@ -25,7 +30,7 @@ public final class HapiMobileSDK {
  private static String random(){byte[] b=new byte[32];new SecureRandom().nextBytes(b);return b64(b);}
  public static String challenge(String v)throws Exception{return b64(MessageDigest.getInstance("SHA-256").digest(v.getBytes(StandardCharsets.UTF_8)));}
  private static String form(Map<String,String> m)throws Exception {StringBuilder b=new StringBuilder();for(Map.Entry<String,String> e:m.entrySet()){if(b.length()>0)b.append('&');b.append(URLEncoder.encode(e.getKey(),"UTF-8")).append('=').append(URLEncoder.encode(e.getValue(),"UTF-8"));}return b.toString();}
- public static Prepared prepare(Profile p,long now)throws Exception {String v=random();Attempt a=new Attempt(random(),random(),v,challenge(v),now);Map<String,String> m=new LinkedHashMap<>();m.put("response_type","code");m.put("client_id",p.client);m.put("redirect_uri",p.callback);m.put("scope","openid profile email");m.put("state",a.state);m.put("nonce",a.nonce);m.put("code_challenge",a.challenge);m.put("code_challenge_method","S256");return new Prepared(a,new URL(ISSUER+"/authorize?"+form(m)));}
+ public static Prepared prepare(Profile p,long now)throws Exception {String v=random();Attempt a=new Attempt(random(),random(),v,challenge(v),now);Map<String,String> m=new LinkedHashMap<>();m.put("response_type","code");m.put("client_id",p.client);m.put("redirect_uri",p.callback);m.put("scope","openid profile email");m.put("state",a.state);m.put("nonce",a.nonce);m.put("code_challenge",a.challenge);m.put("code_challenge_method","S256");return new Prepared(a,new URL(p.issuer+"/authorize?"+form(m)));}
  public static Response strictTransport(URL u,String method,byte[] body)throws Exception {return strictSessionTransport(u,method,body,null);}
  public static Response strictSessionTransport(URL u,String method,byte[] body,String bearer)throws Exception {
   if(!u.toString().equals(ISSUER+"/token")&&!u.toString().equals(ISSUER+"/jwks")&&!u.toString().equals(ISSUER+"/userinfo"))throw new GeneralSecurityException("endpoint");
@@ -46,11 +51,11 @@ public final class HapiMobileSDK {
   byte[] n=dec(text(k,"n")),e=dec(text(k,"e"));BigInteger modulus=new BigInteger(1,n),exponent=new BigInteger(1,e);if(modulus.bitLength()<2048||modulus.bitLength()>4096||e.length>8)throw new GeneralSecurityException("key");
   PublicKey pub=KeyFactory.getInstance("RSA").generatePublic(new RSAPublicKeySpec(modulus,exponent));Signature verifier=Signature.getInstance("SHA256withRSA");verifier.initVerify(pub);verifier.update((s[0]+"."+s[1]).getBytes(StandardCharsets.UTF_8));if(!verifier.verify(dec(s[2])))throw new GeneralSecurityException("signature");
   Object aud=claims.get("aud");boolean audience=p.client.equals(aud)||(aud instanceof JSONArray&&((JSONArray)aud).length()==1&&p.client.equals(((JSONArray)aud).get(0)));
-  long exp=number(claims,"exp"),iat=number(claims,"iat");if(!ISSUER.equals(text(claims,"iss"))||!audience||(claims.has("azp")&&!p.client.equals(claims.opt("azp")))||!nonce.equals(text(claims,"nonce"))||subject==null||subject.isEmpty()||!subject.equals(text(claims,"sub"))||exp<=now||iat>now+30||iat<now-330||exp>iat+330||(claims.has("nbf")&&number(claims,"nbf")>now+30))throw new GeneralSecurityException("binding");return exp;
+  long exp=number(claims,"exp"),iat=number(claims,"iat");if(!p.issuer.equals(text(claims,"iss"))||!audience||(claims.has("azp")&&!p.client.equals(claims.opt("azp")))||!nonce.equals(text(claims,"nonce"))||subject==null||subject.isEmpty()||!subject.equals(text(claims,"sub"))||exp<=now||iat>now+30||iat<now-330||exp>iat+330||(claims.has("nbf")&&number(claims,"nbf")>now+30))throw new GeneralSecurityException("binding");return exp;
  }
  /** Call only after the trusted app adapter atomically consumes the callback. Do not retry ambiguously failed exchanges. */
  public static VerifiedSession exchange(Profile p,Attempt a,String code,String subject,long now,Transport t)throws Exception{
-  if(subject==null||subject.isEmpty()||a.created>now||now-a.created>=300||dec(a.state).length!=32||dec(a.nonce).length!=32||!a.verifier.matches("[A-Za-z0-9._~-]{43,128}")||!challenge(a.verifier).equals(a.challenge)||code==null||!code.matches("[A-Za-z0-9._~-]{16,512}"))throw new GeneralSecurityException("attempt");
+  if(!ISSUER.equals(p.issuer)||subject==null||subject.isEmpty()||a.created>now||now-a.created>=300||dec(a.state).length!=32||dec(a.nonce).length!=32||!a.verifier.matches("[A-Za-z0-9._~-]{43,128}")||!challenge(a.verifier).equals(a.challenge)||code==null||!code.matches("[A-Za-z0-9._~-]{16,512}"))throw new GeneralSecurityException("attempt");
   Map<String,String> m=new LinkedHashMap<>();m.put("grant_type","authorization_code");m.put("client_id",p.client);m.put("redirect_uri",p.callback);m.put("code",code);m.put("code_verifier",a.verifier);
   Response r=t.send(new URL(ISSUER+"/token"),"POST",form(m).getBytes(StandardCharsets.UTF_8));if(r.status!=200)throw new GeneralSecurityException("transport");JSONObject body=json(r.data);String access=text(body,"access_token"),id=text(body,"id_token");long seconds=number(body,"expires_in");if(!"Bearer".equals(text(body,"token_type"))||access.isEmpty()||access.length()>16384||seconds<1||seconds>330)throw new GeneralSecurityException("token");
   Response jwks=t.send(new URL(ISSUER+"/jwks"),"GET",null);if(jwks.status!=200)throw new GeneralSecurityException("transport");long exp=verifyIDToken(id,jwks.data,p,a.nonce,subject,now);String refresh=body.has("refresh_token")?text(body,"refresh_token"):null;if(refresh!=null&&!validRefresh(refresh))throw new GeneralSecurityException("refresh response");return new VerifiedSession(subject,access,id,Math.min(exp,now+seconds),refresh);
@@ -62,7 +67,7 @@ public final class HapiMobileSDK {
  public static final class Binding {
   public final String client,subject,installation;
   public Binding(Profile p,String subject,String installation)throws Exception{
-   if(subject==null||!subject.matches("[A-Za-z0-9._:-]{1,256}")||installation==null||!installation.matches("[A-Za-z0-9_-]{16,128}"))throw new GeneralSecurityException("binding");
+   if(!ISSUER.equals(p.issuer)||subject==null||!subject.matches("[A-Za-z0-9._:-]{1,256}")||installation==null||!installation.matches("[A-Za-z0-9_-]{16,128}"))throw new GeneralSecurityException("binding");
    client=p.client;this.subject=subject;this.installation=installation;
   }
   public String key()throws Exception{return challenge(client+"|"+subject+"|"+installation);}

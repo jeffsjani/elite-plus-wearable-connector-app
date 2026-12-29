@@ -28,11 +28,11 @@ class HapiProofBoundFixture{
         fun integer(b:ByteArray):ByteArray{val v=BigInteger(1,b).toByteArray();return byteArrayOf(2,v.size.toByte())+v}
         val b=integer(sig.copyOfRange(0,32))+integer(sig.copyOfRange(32,64));return byteArrayOf(0x30,b.size.toByte())+b
     }
-    private fun checkProof(path:String,method:String,headers:Map<String,String>,key:Key,token:String?):String{
+    private fun checkProof(path:String,method:String,headers:Map<String,String>,key:Key,token:String?,issuer:String=HapiProofBoundSDK.ISSUER):String{
         val parts=headers.getValue("DPoP").split(".");assertEquals(3,parts.size)
         val header=JSONObject(String(unb64(parts[0])));val claims=JSONObject(String(unb64(parts[1])))
         assertEquals("dpop+jwt",header.getString("typ"));assertEquals("ES256",header.getString("alg"))
-        assertEquals(HapiProofBoundSDK.ISSUER+path,claims.getString("htu"));assertEquals(method,claims.getString("htm"))
+        assertEquals(issuer+path,claims.getString("htu"));assertEquals(method,claims.getString("htm"))
         if(token==null){assertFalse(claims.has("ath"));assertFalse(headers.containsKey("Authorization"))}else{
             assertEquals("DPoP "+token,headers["Authorization"])
             assertEquals(Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(token.toByteArray()),Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP),claims.getString("ath"))
@@ -166,5 +166,131 @@ class HapiProofBoundFixture{
         val after=HapiNativeCallbackJournal.Coordinator(profile,member,proof,journal)
         assertTrue(runCatching{after.accept(callback,manager,now+5)}.isFailure)
         assertEquals(1,sends);assertFalse(String(journal.state!!).contains(state))
+    }
+
+    private val testProfile get()=HapiProofBoundSDK.Profile("eliteplus-device-android-staging",HapiProofBoundSDK.ELITE_CALLBACK,true,HapiProofBoundSDK.Issuer.PUBLIC_TEST_ONLY)
+    private val oldProfile get()=HapiProofBoundSDK.Profile("eliteplus-device-android-staging",HapiProofBoundSDK.ELITE_CALLBACK,true)
+    private fun discovery():JSONObject{
+        val base=HapiProofBoundSDK.PUBLIC_TEST_ISSUER
+        return JSONObject().put("issuer",base).put("authorization_endpoint",base+"/authorize")
+            .put("token_endpoint",base+"/token").put("jwks_uri",base+"/jwks").put("userinfo_endpoint",base+"/userinfo")
+            .put("authorization_response_iss_parameter_supported",true)
+    }
+    @Test fun publicTestIssuerExactDiscoveryAndOrigin(){
+        val p=testProfile;val old=oldProfile;val key=Key();val proof=HapiProofBoundSDK.Proof(key);val member="fixture-issuer-member"
+        val base="https://hapi-native-test-issuer-public-staging.up.railway.app"
+        assertEquals(base,p.issuer.origin);assertEquals(HapiProofBoundSDK.ISSUER,old.issuer.origin)
+        assertEquals(old.core.callback,p.core.callback)
+        assertTrue(runCatching{HapiProofBoundSDK.Profile(p.core.client,p.core.callback,issuer=HapiProofBoundSDK.Issuer.PUBLIC_TEST_ONLY)}.isFailure)
+        assertTrue(runCatching{HapiProofBoundSDK.Profile(p.core.client,"https://wrong.invalid/callback",true,p.issuer)}.isFailure)
+        assertEquals(base+"/token",HapiProofBoundSDK.endpoint(p.issuer,"/token").toString())
+        for(path in listOf("https://wrong.invalid/token","/token?redirect=1","//wrong.invalid/token","/token/../userinfo"))
+            assertTrue(runCatching{HapiProofBoundSDK.endpoint(p.issuer,path)}.isFailure)
+        var sends=0
+        fun manager(meta:JSONObject)=HapiProofBoundSDK.Manager(p,member,proof,Store(),HapiProofBoundSDK.Transport{path,method,headers,body->
+            sends++;assertEquals("/.well-known/openid-configuration",path);assertEquals("GET",method)
+            assertNull(body);assertFalse(headers.containsKey("DPoP"));assertFalse(headers.containsKey("Authorization"))
+            HapiProofBoundSDK.Response(200,meta.toString().toByteArray())
+        })
+        for(field in listOf("issuer","authorization_endpoint","token_endpoint","jwks_uri","userinfo_endpoint","authorization_response_iss_parameter_supported")){
+            assertTrue(runCatching{manager(discovery().put(field,if(field=="authorization_response_iss_parameter_supported")false else HapiProofBoundSDK.ISSUER)).prepare(1798499900)}.isFailure)
+        }
+        val prep=manager(discovery()).prepare(1798499900)
+        assertEquals(base+"/authorize",prep.url.toString().substringBefore("?"));assertTrue(prep.url.query.contains("redirect_uri="))
+        assertEquals(7,sends)
+        assertEquals(HapiProofBoundSDK.ISSUER+"/authorize",HapiProofBoundSDK.Manager(old,member,proof,Store(),HapiProofBoundSDK.Transport{_,_,_,_->error("old prepare must not contact discovery")}).prepare(1798499900).url.toString().substringBefore("?"))
+    }
+    @Test fun issuerBoundTokensDpopHealthAndStorageIsolation(){
+        val v=JSONObject(javaClass.classLoader!!.getResourceAsStream("test-issuer-vectors.json")!!.bufferedReader().use{it.readText()})
+        val now=v.getLong("now");val member=v.getString("subject");val key=Key();val proof=HapiProofBoundSDK.Proof(key)
+        val p=testProfile;val old=oldProfile;val store=Store()
+        val attempt=HapiMobileSDK.Attempt(v.getString("state"),v.getString("nonce"),v.getString("verifier"),v.getString("challenge"),now)
+        assertNotEquals(HapiProofBoundSDK.journalScope(old,member,proof),HapiProofBoundSDK.journalScope(p,member,proof))
+        assertNotEquals(HapiProofBoundSDK.vaultScope(old,member,proof),HapiProofBoundSDK.vaultScope(p,member,proof))
+        assertNotEquals(HapiProofBoundSDK.signingKeyAlias(old,member),HapiProofBoundSDK.signingKeyAlias(p,member))
+        fun oldDigest(s:String)=Base64.encodeToString(MessageDigest.getInstance("SHA-256").digest(s.toByteArray()),Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
+        assertEquals(oldDigest(old.core.client+"|"+member+"|"+proof.thumbprint),HapiProofBoundSDK.vaultScope(old,member,proof))
+        assertEquals(oldDigest("hapi-health-outbox-v1|"+old.core.client+"|"+member+"|"+proof.thumbprint),HapiProofBoundSDK.journalScope(old,member,proof))
+        assertEquals("hapi.staging.proof.v2."+oldDigest(old.core.client+"|"+member),HapiProofBoundSDK.signingKeyAlias(old,member))
+        val oldSession=HapiProofBoundSDK.Session(old.core.client,member,proof.thumbprint,"old-token","hrt_"+"o".repeat(43),now+300)
+        val legacy=JSONObject(oldSession.encode());legacy.remove("issuer");val decoded=HapiProofBoundSDK.Session.decode(legacy.toString())
+        assertEquals(HapiProofBoundSDK.Issuer.EXISTING_STAGING,decoded.issuer)
+        store.save(decoded)
+        var sends=0;var useOldId=false;var renewals=0;var accepted=0
+        val transport=HapiProofBoundSDK.Transport{path,method,headers,body->
+            sends++;fun response(j:JSONObject)=HapiProofBoundSDK.Response(200,j.toString().toByteArray())
+            when(path){
+                "/.well-known/openid-configuration"->{assertFalse(headers.containsKey("DPoP"));assertFalse(headers.containsKey("Authorization"));response(discovery())}
+                "/jwks"->{assertFalse(headers.containsKey("DPoP"));assertFalse(headers.containsKey("Authorization"));response(v.getJSONObject("jwks"))}
+                "/token"->{
+                    checkProof(path,method,headers,key,null,p.issuer.origin)
+                    val form=String(body!!);if(form.contains("authorization_code")){
+                        assertTrue(form.contains("redirect_uri="+java.net.URLEncoder.encode(HapiProofBoundSDK.ELITE_CALLBACK,"UTF-8")))
+                        assertFalse(form.contains("client_secret"))
+                        response(JSONObject().put("token_type","DPoP").put("access_token","test-first").put("refresh_token","hrt_"+"a".repeat(43)).put("id_token",v.getString(if(useOldId)"old" else "test")).put("expires_in",300))
+                    }else{
+                        renewals++;assertTrue(form.contains("hrt_"+"a".repeat(43)));assertTrue(store.r!!.requiresReauthentication)
+                        response(JSONObject().put("token_type","DPoP").put("access_token","test-next").put("refresh_token","hrt_"+"b".repeat(43)).put("expires_in",300).put("scope","openid profile email"))
+                    }
+                }
+                "/userinfo"->{checkProof(path,method,headers,key,if(renewals==0)"test-first" else "test-next",p.issuer.origin);response(JSONObject().put("sub",member))}
+                else->{assertEquals("/health/v1/ingest",path);checkProof(path,method,headers,key,"test-next",p.issuer.origin);accepted++;response(JSONObject().put("status","accepted").put("duplicate",false))}
+            }
+        }
+        val manager=HapiProofBoundSDK.Manager(p,member,proof,store,transport)
+        val raw="""{"batchId":"fixture","stream":"StepsRecord","prior":null,"next":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","mode":"delta","upsertions":[],"deletions":[]}""".toByteArray()
+        // Old tokens and stores must not even reach discovery or a transport on another issuer.
+        assertTrue(runCatching{manager.renew(now)}.isFailure);assertTrue(runCatching{manager.ingest(raw,now)}.isFailure)
+        assertTrue(runCatching{manager.exchange(attempt,"abcdefghijklmnop",now)}.isFailure)
+        assertTrue(runCatching{manager.prepare(now)}.isFailure)
+        assertTrue(runCatching{manager.clearLocalSession()}.isFailure);assertEquals(0,sends);assertEquals("old-token",store.r!!.access)
+        store.remove();useOldId=true
+        assertTrue(runCatching{manager.exchange(attempt,"abcdefghijklmnop",now)}.isFailure);assertNull(store.r)
+        useOldId=false;manager.exchange(attempt,"abcdefghijklmnop",now);assertEquals(p.issuer,store.r!!.issuer)
+        manager.renew(now+5);assertEquals(p.issuer,store.r!!.issuer);assertEquals(1,renewals)
+        // Wrong issuer cannot adopt, refresh or remove the newly selected test session.
+        val reverse=HapiProofBoundSDK.Manager(old,member,proof,store,transport)
+        val count=sends
+        assertTrue(runCatching{reverse.renew(now+6)}.isFailure)
+        assertTrue(runCatching{reverse.ingest(raw,now+6)}.isFailure)
+        assertTrue(runCatching{reverse.clearLocalSession()}.isFailure);assertEquals(count,sends)
+        val oldJournal=JournalStore();val oldQ=HapiHealthJournal.Stream(old,member,proof,"StepsRecord",oldJournal)
+        oldQ.stage("legacy-token",emptyList(),emptyList())
+        val mixed=HapiHealthJournal.Stream(p,member,proof,"StepsRecord",oldJournal)
+        assertTrue(runCatching{mixed.committedCursor()}.isFailure)
+        assertTrue(runCatching{oldQ.deliver(manager,now+7)}.isFailure);assertEquals(count,sends)
+        val q=HapiHealthJournal.Stream(p,member,proof,"StepsRecord",JournalStore())
+        q.stage("new-native-token",emptyList(),emptyList());q.deliver(manager,now+8)
+        assertEquals(1,accepted);assertEquals("new-native-token",q.committedCursor().nativeToken)
+        // The older bearer core must not be usable for this test issuer.
+        assertTrue(runCatching{HapiMobileSDK.exchange(p.core,attempt,"abcdefghijklmnop",member,now){_,_,_->error("must reject before transport")}}.isFailure)
+        assertTrue(runCatching{HapiMobileSDK.Binding(p.core,member,"fixture-installation-id")}.isFailure)
+    }
+    @Test fun publicTestCallbackRequiresExactRfc9207Issuer(){
+        val p=testProfile;val old=oldProfile;val member="callback-test-issuer";val key=Key();val proof=HapiProofBoundSDK.Proof(key);val now=1798499900L
+        var tokenRequests=0;var metaRequests=0
+        val transport=HapiProofBoundSDK.Transport{path,method,headers,body->
+            if(path=="/.well-known/openid-configuration"){metaRequests++;HapiProofBoundSDK.Response(200,discovery().toString().toByteArray())}
+            else{assertEquals("/token",path);checkProof(path,method,headers,key,null,p.issuer.origin);tokenRequests++;HapiProofBoundSDK.Response(503,ByteArray(0))}
+        }
+        val manager=HapiProofBoundSDK.Manager(p,member,proof,Store(),transport)
+        val oldManager=HapiProofBoundSDK.Manager(old,member,proof,Store(),transport)
+        val journal=JournalStore();val c=HapiNativeCallbackJournal.Coordinator(p,member,proof,journal)
+        assertTrue(runCatching{c.begin(now)}.isFailure);assertTrue(runCatching{c.begin(now,oldManager)}.isFailure)
+        assertEquals(0,metaRequests)
+        val url=c.begin(now,manager);assertEquals(p.issuer.origin+"/authorize",url.toString().substringBefore("?"));assertEquals(1,metaRequests)
+        val state=url.query.split("&").first{it.startsWith("state=")}.substringAfter("=")
+        val callback=p.core.callback+"?code=abcdefghijklmnop&state="+state
+        assertTrue(c.recognizes(callback));assertTrue(runCatching{c.accept(callback,manager,now+1)}.isFailure)
+        val wrongIssuer=java.net.URLEncoder.encode(old.issuer.origin,"UTF-8")
+        assertTrue(runCatching{c.accept(callback+"&iss="+wrongIssuer,manager,now+2)}.isFailure)
+        val oldCoordinator=HapiNativeCallbackJournal.Coordinator(old,member,proof,journal)
+        assertTrue(runCatching{oldCoordinator.accept(callback,oldManager,now+2)}.isFailure)
+        val exact=callback+"&iss="+java.net.URLEncoder.encode(p.issuer.origin,"UTF-8")
+        assertTrue(runCatching{c.accept(exact,oldManager,now+3)}.isFailure)
+        assertEquals(0,tokenRequests)
+        assertTrue(runCatching{c.accept(exact,manager,now+4)}.isFailure);assertEquals(1,tokenRequests)
+        assertTrue(runCatching{HapiNativeCallbackJournal.Coordinator(p,member,proof,journal).accept(exact,manager,now+5)}.isFailure)
+        assertEquals(1,tokenRequests)
     }
 }

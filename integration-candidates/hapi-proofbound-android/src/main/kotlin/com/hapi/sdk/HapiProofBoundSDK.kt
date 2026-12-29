@@ -22,6 +22,7 @@ import org.json.JSONObject
 /** Isolated staging module. No production endpoints, WebView tokens or existing wearable credentials. */
 object HapiProofBoundSDK {
     const val ISSUER = "https://id-staging.hapiinc.com"
+    const val PUBLIC_TEST_ISSUER = "https://hapi-native-test-issuer-public-staging.up.railway.app"
     const val ELITE_CALLBACK = "https://native-id-staging.hapiinc.com/native/eliteplus/android/callback"
     private val random=SecureRandom()
     private fun b64(data:ByteArray)=Base64.encodeToString(data,Base64.URL_SAFE or Base64.NO_PADDING or Base64.NO_WRAP)
@@ -39,10 +40,18 @@ object HapiProofBoundSDK {
     }
     private fun json(b:ByteArray):JSONObject {check(b.size<=65536);return JSONObject(String(b,Charsets.UTF_8))}
     private fun form(vararg args:Pair<String,String>)=utf(args.joinToString("&"){URLEncoder.encode(it.first,"UTF-8")+"="+URLEncoder.encode(it.second,"UTF-8")})
-    class Profile(client:String,callback:String,certified:Boolean=false) {
+    /** No URL string, discovery document, callback, or remote flag can select this public test issuer.
+     * Explicit build-time opt-in only. Public authentication remains closed. */
+    enum class Issuer(val origin:String) { EXISTING_STAGING(ISSUER), PUBLIC_TEST_ONLY(PUBLIC_TEST_ISSUER) }
+    class Profile(client:String,callback:String,certified:Boolean=false,val issuer:Issuer=Issuer.EXISTING_STAGING) {
         val core:HapiMobileSDK.Profile
-        init{check(certified&&client=="eliteplus-device-android-staging"&&callback==ELITE_CALLBACK);core=HapiMobileSDK.Profile(client,callback)}
+        init{check(certified&&client=="eliteplus-device-android-staging"&&callback==ELITE_CALLBACK);core=HapiMobileSDK.Profile(client,callback,issuer.origin)}
     }
+    // Preserve old staging namespace byte-for-byte; the test issuer has no access to any old session,
+    // proof key, callback attempt, cursor or outbox, even if the canonical subject/installed client matches.
+    private fun isolated(profile:Profile,base:String)=if(profile.issuer==Issuer.EXISTING_STAGING)base else base+"|issuer="+profile.issuer.origin
+    internal fun vaultScope(profile:Profile,member:String,proof:Proof):String { check(subject(member));return sha(utf(isolated(profile,profile.core.client+"|"+member+"|"+proof.thumbprint))) }
+    internal fun signingKeyAlias(profile:Profile,member:String):String { check(subject(member));return "hapi.staging.proof.v2."+sha(utf(isolated(profile,profile.core.client+"|"+member))) }
     interface SigningKey {
         val publicKey:ECPublicKey
         /** DER ECDSA signature, converted into JOSE R||S by the proof builder. */
@@ -71,11 +80,11 @@ object HapiProofBoundSDK {
         private val y=b64(fixed(key.publicKey.w.affineY.toByteArray()))
         val thumbprint=sha(utf(canonicalJwk(x,y)))
         fun publicJwk()=JSONObject(canonicalJwk(x,y))
-        fun make(method:String,path:String,token:String?=null,now:Long=System.currentTimeMillis()/1000):String {
+        fun make(method:String,path:String,token:String?=null,now:Long=System.currentTimeMillis()/1000,issuer:Issuer=Issuer.EXISTING_STAGING):String {
             check((method=="POST"&&path=="/token"&&token==null)||(method=="GET"&&path=="/userinfo"&&token!=null)||(method=="POST"&&path=="/health/v1/ingest"&&token!=null))
             check(now>0)
             val h=JSONObject().put("typ","dpop+jwt").put("alg","ES256").put("jwk",publicJwk())
-            val p=JSONObject().put("htm",method).put("htu",ISSUER+path).put("jti",b64(ByteArray(24).also(random::nextBytes))).put("iat",now)
+            val p=JSONObject().put("htm",method).put("htu",issuer.origin+path).put("jti",b64(ByteArray(24).also(random::nextBytes))).put("iat",now)
             if(token!=null){check(access(token));p.put("ath",sha(utf(token)))}
             val data=b64(utf(h.toString()))+"."+b64(utf(p.toString()))
             return data+"."+b64(derToJose(key.sign(utf(data))))
@@ -90,7 +99,7 @@ object HapiProofBoundSDK {
         companion object {
             fun open(profile:Profile,expectedSubject:String,allowNewEnrollment:Boolean=false):AndroidKey {
                 check(subject(expectedSubject))
-                val alias="hapi.staging.proof.v2."+sha(utf(profile.core.client+"|"+expectedSubject))
+                val alias=signingKeyAlias(profile,expectedSubject)
                 val ks=KeyStore.getInstance("AndroidKeyStore").apply{load(null)}
                 if(!ks.containsAlias(alias)){
                     check(allowNewEnrollment){"proof key unavailable"}
@@ -110,21 +119,24 @@ object HapiProofBoundSDK {
         }
     }
     internal fun journalScope(profile:Profile,member:String,proof:Proof):String {
-        check(subject(member));return sha(utf("hapi-health-outbox-v1|"+profile.core.client+"|"+member+"|"+proof.thumbprint))
+        check(subject(member));return sha(utf(isolated(profile,"hapi-health-outbox-v1|"+profile.core.client+"|"+member+"|"+proof.thumbprint)))
     }
     class Session internal constructor(internal val client:String,internal val subject:String,internal val thumb:String,
-                  internal val access:String,internal val refresh:String?,internal val expires:Long) {
+                  internal val access:String,internal val refresh:String?,internal val expires:Long,internal val issuer:Issuer=Issuer.EXISTING_STAGING) {
         val requiresReauthentication get()=refresh==null
         override fun toString()="HAPI proof-bound session (redacted)"
         internal fun encode()=JSONObject().put("client",client).put("subject",subject).put("thumb",thumb)
-            .put("access",access).put("refresh",refresh ?: JSONObject.NULL).put("expires",expires).toString()
+            .put("access",access).put("refresh",refresh ?: JSONObject.NULL).put("expires",expires).put("issuer",issuer.origin).toString()
         companion object {internal fun decode(raw:String):Session {
-            val j=JSONObject(raw);return Session(text(j,"client"),text(j,"subject"),text(j,"thumb"),text(j,"access"),if(j.isNull("refresh"))null else text(j,"refresh"),number(j,"expires"))
+            val j=JSONObject(raw);val origin=if(j.has("issuer"))text(j,"issuer") else ISSUER
+            val issuer=Issuer.entries.singleOrNull{it.origin==origin}?:error("invalid session issuer")
+            return Session(text(j,"client"),text(j,"subject"),text(j,"thumb"),text(j,"access"),if(j.isNull("refresh"))null else text(j,"refresh"),number(j,"expires"),issuer)
         }}
     }
     interface Store {fun load():Session?;fun save(s:Session);fun remove()}
     class Vault(context:Context,profile:Profile,expectedSubject:String,proof:Proof):Store {
-        private val scope=sha(utf(profile.core.client+"|"+expectedSubject+"|"+proof.thumbprint))
+        private val scope=vaultScope(profile,expectedSubject,proof)
+        private val issuer=profile.issuer
         private val alias="hapi.staging.proof.session.v2."+scope
         private val prefs=context.applicationContext.getSharedPreferences("hapi_staging_proof_sessions_v2",Context.MODE_PRIVATE)
         init{check(subject(expectedSubject))}
@@ -138,9 +150,10 @@ object HapiProofBoundSDK {
         override fun load():Session?{
             val raw=prefs.getString(scope,null)?:return null;val b=Base64.decode(raw,Base64.NO_WRAP);check(b.size in 29..70000)
             val c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.DECRYPT_MODE,key(false),GCMParameterSpec(128,b.copyOfRange(0,12)));c.updateAAD(utf(scope))
-            return Session.decode(String(c.doFinal(b.copyOfRange(12,b.size)),Charsets.UTF_8))
+            return Session.decode(String(c.doFinal(b.copyOfRange(12,b.size)),Charsets.UTF_8)).also{check(it.issuer==issuer)}
         }
         override fun save(s:Session){
+            check(s.issuer==issuer)
             val c=Cipher.getInstance("AES/GCM/NoPadding");c.init(Cipher.ENCRYPT_MODE,key(true));c.updateAAD(utf(scope));val sealed=c.doFinal(utf(s.encode()));check(c.iv.size==12)
             check(prefs.edit().putString(scope,Base64.encodeToString(c.iv+sealed,Base64.NO_WRAP)).commit())
         }
@@ -148,9 +161,13 @@ object HapiProofBoundSDK {
     }
     data class Response(val status:Int,val bytes:ByteArray)
     fun interface Transport{fun send(path:String,method:String,headers:Map<String,String>,body:ByteArray?):Response}
-    val strictTransport=Transport{path,method,headers,body->
-        check(path in listOf("/token","/jwks","/userinfo","/health/v1/ingest"))
-        val c=URL(ISSUER+path).openConnection() as HttpsURLConnection
+    internal fun endpoint(issuer:Issuer,path:String):URL{
+        check(path in listOf("/token","/jwks","/userinfo","/health/v1/ingest","/.well-known/openid-configuration"))
+        check(path!="/.well-known/openid-configuration"||issuer==Issuer.PUBLIC_TEST_ONLY)
+        return URL(issuer.origin+path)
+    }
+    private fun transportFor(issuer:Issuer)=Transport{path,method,headers,body->
+        val c=endpoint(issuer,path).openConnection() as HttpsURLConnection
         try{
             c.instanceFollowRedirects=false;c.useCaches=false;c.connectTimeout=15000;c.readTimeout=30000;c.requestMethod=method
             headers.forEach{(k,v)->c.setRequestProperty(k,v)}
@@ -159,39 +176,62 @@ object HapiProofBoundSDK {
             c.inputStream.use{input->val b=ByteArray(4096);while(true){val n=input.read(b);if(n<0)break;check(out.size()+n<=65536);out.write(b,0,n)}};Response(status,out.toByteArray())
         }finally{c.disconnect()}
     }
+    val strictTransport=transportFor(Issuer.EXISTING_STAGING)
     class Manager(private val profile:Profile,private val expectedSubject:String,private val proof:Proof,private val store:Store,
-                  private val transport:Transport=strictTransport){
+                  private val transport:Transport=transportFor(profile.issuer)){
+        private var discoveryVerified=false
         init{check(subject(expectedSubject))}
-        @Synchronized fun prepare(now:Long=System.currentTimeMillis()/1000)=HapiMobileSDK.prepare(profile.core,now)
+        @Synchronized fun prepare(now:Long=System.currentTimeMillis()/1000):HapiMobileSDK.Prepared {
+            store.load()?.let(::checkBinding)
+            ensureDiscovery(now);return HapiMobileSDK.prepare(profile.core,now)
+        }
         private fun request(path:String,method:String,token:String?,body:ByteArray?,isForm:Boolean,now:Long):JSONObject{
             val h=linkedMapOf("Accept" to "application/json")
-            if(path!="/jwks")h["DPoP"]=proof.make(method,path,token,now)
+            if(path!="/jwks"&&path!="/.well-known/openid-configuration")h["DPoP"]=proof.make(method,path,token,now,profile.issuer)
+            else check(method=="GET"&&token==null&&body==null)
             if(token!=null)h["Authorization"]="DPoP $token"
             if(body!=null)h["Content-Type"]=if(isForm)"application/x-www-form-urlencoded" else "application/json"
             val out=transport.send(path,method,h,body);check(out.status==200);return json(out.bytes)
         }
+        private fun ensureDiscovery(now:Long){
+            // Keep the old staging path unchanged. The opted-in public test path requires exact metadata
+            // before its first token/resource operation. Metadata is never used to choose transport URLs.
+            if(profile.issuer==Issuer.EXISTING_STAGING||discoveryVerified)return
+            val meta=request("/.well-known/openid-configuration","GET",null,null,false,now)
+            val base=profile.issuer.origin
+            check(text(meta,"issuer")==base&&text(meta,"authorization_endpoint")==base+"/authorize"&&
+                text(meta,"token_endpoint")==base+"/token"&&text(meta,"jwks_uri")==base+"/jwks"&&
+                text(meta,"userinfo_endpoint")==base+"/userinfo"&&meta.get("authorization_response_iss_parameter_supported")==true)
+            discoveryVerified=true
+        }
         private fun info(token:String,now:Long){check(text(request("/userinfo","GET",token,null,false,now),"sub")==expectedSubject)}
+        private fun checkBinding(r:Session){
+            check(r.issuer==profile.issuer&&r.client==profile.core.client&&r.subject==expectedSubject&&r.thumb==proof.thumbprint&&access(r.access)&&(r.refresh==null||refresh(r.refresh)))
+        }
         private fun current():Session{
-            val r=store.load()?:error("reauthenticate");check(r.client==profile.core.client&&r.subject==expectedSubject&&r.thumb==proof.thumbprint&&access(r.access)&&(r.refresh==null||refresh(r.refresh)));return r
+            val r=store.load()?:error("reauthenticate");checkBinding(r);return r
         }
         private fun parse(j:JSONObject,now:Long):Session {
             val a=text(j,"access_token");val r=text(j,"refresh_token");val ttl=number(j,"expires_in")
             check(text(j,"token_type")=="DPoP"&&access(a)&&refresh(r)&&ttl in 1..330)
-            return Session(profile.core.client,expectedSubject,proof.thumbprint,a,r,now+ttl)
+            return Session(profile.core.client,expectedSubject,proof.thumbprint,a,r,now+ttl,profile.issuer)
         }
         /** Call only after the trusted app callback atomically consumed state. */
         @Synchronized fun exchange(a:HapiMobileSDK.Attempt,code:String,now:Long=System.currentTimeMillis()/1000){
             check(a.created<=now&&now-a.created<300&&a.state.matches(Regex("^[A-Za-z0-9_-]{43}$"))&&a.nonce.matches(Regex("^[A-Za-z0-9_-]{43}$"))&&
                 a.verifier.matches(Regex("^[A-Za-z0-9._~-]{43,128}$"))&&HapiMobileSDK.challenge(a.verifier)==a.challenge&&code.matches(Regex("^[A-Za-z0-9._~-]{16,512}$")))
+            store.load()?.let(::checkBinding)
+            ensureDiscovery(now)
             val j=request("/token","POST",null,form("grant_type" to "authorization_code","client_id" to profile.core.client,"redirect_uri" to profile.core.callback,
                 "code" to code,"code_verifier" to a.verifier),true,now);val r=parse(j,now)
             val jwks=request("/jwks","GET",null,null,false,now)
             val exp=HapiMobileSDK.verifyIDToken(text(j,"id_token"),utf(jwks.toString()),profile.core,a.nonce,expectedSubject,now)
-            info(r.access,now);store.save(Session(r.client,r.subject,r.thumb,r.access,r.refresh,minOf(exp,r.expires)))
+            info(r.access,now);store.save(Session(r.client,r.subject,r.thumb,r.access,r.refresh,minOf(exp,r.expires),r.issuer))
         }
         @Synchronized fun renew(now:Long=System.currentTimeMillis()/1000){
             val old=current();val token=old.refresh?:error("reauthenticate")
-            store.save(Session(old.client,old.subject,old.thumb,old.access,null,old.expires))
+            ensureDiscovery(now)
+            store.save(Session(old.client,old.subject,old.thumb,old.access,null,old.expires,old.issuer))
             val j=request("/token","POST",null,form("grant_type" to "refresh_token","client_id" to old.client,"refresh_token" to token),true,now)
             val next=parse(j,now);check(next.refresh!=token&&scope(text(j,"scope")));info(next.access,now);store.save(next)
         }
@@ -199,6 +239,7 @@ object HapiProofBoundSDK {
             check(batch.size<=800000)
             val j=JSONObject(String(batch,Charsets.UTF_8));check(j.keys().asSequence().toSet()==setOf("batchId","stream","prior","next","mode","upsertions","deletions"))
             val r=current();check(r.refresh!=null&&r.expires>now)
+            ensureDiscovery(now)
             val resp=request("/health/v1/ingest","POST",r.access,batch,false,now);val status=text(resp,"status")
             check(status in setOf("accepted","resnapshot_required")&&resp.get("duplicate") is Boolean);return status
         }
@@ -209,7 +250,7 @@ object HapiProofBoundSDK {
         @Synchronized internal fun ingestJournal(scope:String,batch:ByteArray,now:Long):String {
             check(scope==journalScope(profile,expectedSubject,proof));return ingest(batch,now)
         }
-        @Synchronized fun clearLocalSession()=store.remove()
+        @Synchronized fun clearLocalSession(){store.load()?.let(::checkBinding);store.remove()}
         @Synchronized fun requiresReauthentication()=current().requiresReauthentication
     }
 }
