@@ -1,0 +1,7 @@
+<!-- Example only: merge into separate certified signed staging MainActivity, never auto-merged by this library. -->
+<intent-filter xmlns:android="http://schemas.android.com/apk/res/android" android:autoVerify="true">
+    <action android:name="android.intent.action.VIEW" />
+    <category android:name="android.intent.category.DEFAULT" />
+    <category android:name="android.intent.category.BROWSABLE" />
+    <data android:scheme="https" android:host="native-id-staging.hapiinc.com" android:path="/native/eliteplus/android/callback" />
+</intent-filter>
