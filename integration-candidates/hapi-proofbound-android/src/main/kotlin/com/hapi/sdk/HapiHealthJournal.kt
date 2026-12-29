@@ -79,7 +79,8 @@ object HapiHealthJournal {
             try{out.write(cipher.iv+sealed);file.finishWrite(out)}catch(t:Throwable){file.failWrite(out);throw t}
         }}
     }
-    data class Cursor(val nativeToken:String?,val needsResnapshot:Boolean)
+    /** A successful resnapshot restarts ingestion, not proof that deleted history was reconciled. */
+    data class Cursor(val nativeToken:String?,val needsResnapshot:Boolean,val requiresHistoryReconciliation:Boolean=false)
     class Stream(private val profile:HapiProofBoundSDK.Profile,member:String,proof:HapiProofBoundSDK.Proof,private val stream:String,private val store:Store){
         private val sessionScope=HapiProofBoundSDK.journalScope(profile,member,proof)
         private val scope=stateScope(profile,member,proof,stream)
@@ -87,10 +88,14 @@ object HapiHealthJournal {
         private fun state():Pair<ByteArray?,JSONObject>{
             val old=store.read()
             val s=if(old==null)JSONObject().put("scope",scope).put("cursor",JSONObject.NULL).put("checkpoint",JSONObject.NULL)
-                .put("stale",false).put("pending",JSONObject.NULL).put("retired",false)
+                .put("stale",false).put("historyGap",false).put("pending",JSONObject.NULL).put("retired",false)
                 else{check(old.size<=maxBytes);JSONObject(String(old,Charsets.UTF_8))}
             check(s.getString("scope")==scope)
             val cursor=nullable(s,"cursor");val checkpoint=nullable(s,"checkpoint")
+            // Older candidate journals had no persistent history-gap field. If data was ever ACKed,
+            // we cannot attest that a prior token expiry did not occur. Conservatively require review.
+            if(!s.has("historyGap"))s.put("historyGap",cursor!=null||s.getBoolean("stale"))
+            check(!s.getBoolean("stale")||s.getBoolean("historyGap"))
             check((cursor==null)==(checkpoint==null)&&utf(cursor?:"").size<=65536)
             if(!s.isNull("pending")){
                 val p=s.getJSONObject("pending");val bytes=decode(p.getString("bytes"));val body=JSONObject(String(bytes,Charsets.UTF_8))
@@ -103,7 +108,7 @@ object HapiHealthJournal {
         private fun save(old:ByteArray?,s:JSONObject){val next=utf(s.toString());check(next.size<=maxBytes);store.replace(old,next)}
         @Synchronized fun committedCursor():Cursor {
             val(_,s)=state();check(!s.getBoolean("retired"))
-            return Cursor(nullable(s,"cursor"),s.getBoolean("stale"))
+            return Cursor(nullable(s,"cursor"),s.getBoolean("stale"),s.getBoolean("historyGap"))
         }
         @Synchronized fun hasPending():Boolean{val(_,s)=state();return !s.isNull("pending")}
         /** Only approved Health Connect wire fields; no user or install ID, changes token, or extra metadata in the envelope. */
@@ -133,7 +138,7 @@ object HapiHealthJournal {
             val(old,s)=state();check(!s.getBoolean("retired"));if(s.isNull("pending"))return
             val p=s.getJSONObject("pending");val mode=p.getString("mode")
             val status=manager.ingestJournal(sessionScope,decode(p.getString("bytes")),now)
-            if(mode=="expired"){check(status=="resnapshot_required");s.put("stale",true)}
+            if(mode=="expired"){check(status=="resnapshot_required");s.put("stale",true).put("historyGap",true)}
             else{check(status=="accepted");s.put("cursor",p.get("cursor")).put("checkpoint",p.get("next")).put("stale",false)}
             s.put("pending",JSONObject.NULL);save(old,s)
         }
@@ -141,7 +146,7 @@ object HapiHealthJournal {
         @Synchronized fun retireAfterFence(verified:Boolean){
             check(verified);val(old,s)=state()
             s.put("cursor",JSONObject.NULL).put("checkpoint",JSONObject.NULL).put("pending",JSONObject.NULL)
-                .put("stale",false).put("retired",true);save(old,s)
+                .put("stale",false).put("historyGap",false).put("retired",true);save(old,s)
         }
     }
 }

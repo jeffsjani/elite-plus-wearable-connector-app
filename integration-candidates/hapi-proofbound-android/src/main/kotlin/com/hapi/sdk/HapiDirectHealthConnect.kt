@@ -3,6 +3,7 @@ package com.hapi.sdk
 import android.content.Context
 import android.os.Build
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.HealthConnectFeatures
 import androidx.health.connect.client.changes.DeletionChange
 import androidx.health.connect.client.changes.UpsertionChange
 import androidx.health.connect.client.permission.HealthPermission
@@ -12,6 +13,8 @@ import androidx.health.connect.client.request.ChangesTokenRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -34,6 +37,8 @@ object HapiDirectHealthConnect {
     fun readPermissions(streams:Set<String>):Set<String>{
         require(streams.isNotEmpty());return streams.map { HealthPermission.getReadPermission(types.getValue(it)) }.toSet()
     }
+    /** Request this only after explicit member opt-in and runtime feature availability. */
+    val backgroundReadPermission:String get()=HealthPermission.PERMISSION_READ_HEALTH_DATA_IN_BACKGROUND
     fun available(context:Context)= Build.VERSION.SDK_INT>=28 && HealthConnectClient.getSdkStatus(context)==HealthConnectClient.SDK_AVAILABLE
     private val idFormat=Regex("^[A-Za-z0-9_-]{1,128}$")
     internal fun row(id:String,origin:String,version:Instant,metric:String,unit:String,value:Double,start:Instant,end:Instant,index:Int?=null):JSONObject {
@@ -75,13 +80,18 @@ object HapiDirectHealthConnect {
     internal data class Changes(val rows:List<JSONObject>,val removed:List<String>,val nextToken:String,val expired:Boolean,val hasMore:Boolean)
     internal interface Source {
         suspend fun allowed():Boolean
+        suspend fun backgroundAllowed():Boolean=false
         suspend fun changesToken():String
         suspend fun snapshot(start:Instant,end:Instant,pageToken:String?):Snapshot
         suspend fun changes(token:String):Changes
     }
-    private class NativeSource(private val context:Context,private val client:HealthConnectClient,private val stream:String,private val floor:Instant):Source{
+    internal class NativeSource(private val client:HealthConnectClient,private val stream:String,private val floor:Instant,
+        private val isAvailable:()->Boolean):Source{
         private val type=types.getValue(stream)
-        override suspend fun allowed()=available(context)&&client.permissionController.getGrantedPermissions().containsAll(readPermissions(setOf(stream)))
+        override suspend fun allowed()=isAvailable()&&client.permissionController.getGrantedPermissions().containsAll(readPermissions(setOf(stream)))
+        override suspend fun backgroundAllowed()=isAvailable()&&
+            client.features.getFeatureStatus(HealthConnectFeatures.FEATURE_READ_HEALTH_DATA_IN_BACKGROUND)==HealthConnectFeatures.FEATURE_STATUS_AVAILABLE&&
+            backgroundReadPermission in client.permissionController.getGrantedPermissions()
         override suspend fun changesToken()=client.getChangesToken(ChangesTokenRequest(setOf(type)))
         private fun within(r:Record)=when(r){
             is StepsRecord->r.startTime;is HeartRateRecord->r.startTime;is SleepSessionRecord->r.startTime
@@ -135,27 +145,51 @@ object HapiDirectHealthConnect {
         fun deliver()
         fun retire()
     }
-    private class JournalQueue(private val journal:HapiHealthJournal.Stream,private val manager:HapiProofBoundSDK.Manager):Queue {
+    internal class JournalQueue(private val journal:HapiHealthJournal.Stream,private val manager:HapiProofBoundSDK.Manager,
+        private val clock:()->Long={System.currentTimeMillis()/1000}):Queue {
         override fun cursor()=journal.committedCursor()
         override fun pending()=journal.hasPending()
         override fun stage(next:String?,rows:List<JSONObject>,removed:List<String>,expired:Boolean)=journal.stage(next,rows,removed,expired)
-        override fun deliver()=journal.deliver(manager)
+        override fun deliver()=journal.deliver(manager,clock())
         override fun retire()=journal.retireAfterFence(true)
     }
     enum class Result{IDLE,ACCEPTED,MORE,RESNAPSHOT_REQUIRED}
+    enum class Execution{FOREGROUND,BACKGROUND}
+    data class DrainResult(val processed:Int,val needsAnotherInvocation:Boolean,val requiresHistoryReconciliation:Boolean)
     /** `grant` must check current HAPI Connect consent and device/account state, never a stale WebView flag. */
     class Coordinator internal constructor(private val source:Source,private val queue:Queue,private val start:Instant,
         private val grant:suspend()->Boolean,private val clock:()->Instant={Instant.now()}) {
         private val mutex=Mutex();private var retired=false
-        private suspend fun allowed(){check(!retired&&grant()&&source.allowed()){"consent or native read permission unavailable"}}
+        private suspend fun allowed(execution:Execution){
+            currentCoroutineContext().ensureActive()
+            check(!retired&&grant()&&source.allowed()&&(execution!=Execution.BACKGROUND||source.backgroundAllowed())){"consent or native read permission unavailable"}
+            currentCoroutineContext().ensureActive()
+        }
         private fun capacity(rows:List<JSONObject>,removed:List<String>){
             // Do not fragment a parent or skip an over-limit response. The server contract cannot acknowledge partial parent versions.
             check(rows.size+removed.size<=1000){"oversized parent/change page requires bounded upstream support"}
         }
         /** A bounded unit of work; the host schedules another call for MORE/RESNAPSHOT_REQUIRED. */
-        suspend fun syncOnce():Result=withContext(Dispatchers.IO){mutex.withLock{
-            allowed()
-            if(queue.pending()){allowed();queue.deliver();return@withLock Result.MORE}
+        suspend fun syncOnce(execution:Execution=Execution.FOREGROUND):Result=withContext(Dispatchers.IO){mutex.withLock{
+            step(execution)
+        }}
+        /** A bounded, cancellable drain. Background mode must be explicitly selected by trusted host. */
+        suspend fun drain(execution:Execution,maxPages:Int=8):DrainResult=withContext(Dispatchers.IO){mutex.withLock{
+            require(maxPages in 1..16);var processed=0
+            for(i in 0 until maxPages){
+                val result=step(execution)
+                if(result==Result.IDLE)return@withLock DrainResult(processed,false,queue.cursor().requiresHistoryReconciliation)
+                processed++
+            }
+            DrainResult(processed,true,queue.cursor().requiresHistoryReconciliation)
+        }}
+        /** Never treat successful new capture as proof of past erasure if earlier changes token expired. */
+        suspend fun requiresHistoryReconciliation():Boolean=withContext(Dispatchers.IO){mutex.withLock{
+            check(!retired);queue.cursor().requiresHistoryReconciliation
+        }}
+        private suspend fun step(execution:Execution):Result {
+            allowed(execution)
+            if(queue.pending()){allowed(execution);queue.deliver();return Result.MORE}
             val committed=queue.cursor()
             val prior=if(committed.nativeToken==null||committed.needsResnapshot)null else CaptureCursor.parse(committed.nativeToken,start)
             if(prior==null||prior.end!=null){
@@ -165,16 +199,16 @@ object HapiDirectHealthConnect {
                 val result=source.snapshot(start,end,cursor.page)
                 capacity(result.rows,emptyList());check(result.pageToken==null||result.pageToken!=cursor.page)
                 val next=if(result.pageToken==null)CaptureCursor(cursor.token,start,null,null) else cursor.copy(page=result.pageToken)
-                allowed();queue.stage(next.encode(),result.rows,emptyList());allowed();queue.deliver()
-                return@withLock Result.MORE
+                allowed(execution);queue.stage(next.encode(),result.rows,emptyList());allowed(execution);queue.deliver()
+                return Result.MORE
             }
             val result=source.changes(prior.token)
-            if(result.expired){allowed();queue.stage(null,emptyList(),emptyList(),true);allowed();queue.deliver();return@withLock Result.RESNAPSHOT_REQUIRED}
+            if(result.expired){allowed(execution);queue.stage(null,emptyList(),emptyList(),true);allowed(execution);queue.deliver();return Result.RESNAPSHOT_REQUIRED}
             capacity(result.rows,result.removed);check(result.nextToken.isNotBlank())
-            if(result.nextToken==prior.token){check(result.rows.isEmpty()&&result.removed.isEmpty()&&!result.hasMore);return@withLock Result.IDLE}
-            allowed();queue.stage(prior.copy(token=result.nextToken).encode(),result.rows,result.removed);allowed();queue.deliver()
-            if(result.hasMore)Result.MORE else Result.ACCEPTED
-        }}
+            if(result.nextToken==prior.token){check(result.rows.isEmpty()&&result.removed.isEmpty()&&!result.hasMore);return Result.IDLE}
+            allowed(execution);queue.stage(prior.copy(token=result.nextToken).encode(),result.rows,result.removed);allowed(execution);queue.deliver()
+            return if(result.hasMore)Result.MORE else Result.ACCEPTED
+        }
         /** Retires only this isolated journal after independently verified app-scoped deletion fence. */
         suspend fun retireAfterFence(verified:Boolean)=withContext(Dispatchers.IO){mutex.withLock{
             check(verified);retired=true;queue.retire()
@@ -186,6 +220,6 @@ object HapiDirectHealthConnect {
         check(available(context));require(stream in candidateStreams&&start<Instant.now())
         val app=context.applicationContext;val client=HealthConnectClient.getOrCreate(app)
         val journal=HapiHealthJournal.Stream(profile,member,proof,stream,HapiHealthJournal.SealedFileStore(app,profile,member,proof,stream))
-        return Coordinator(NativeSource(app,client,stream,start),JournalQueue(journal,manager),start,grant)
+        return Coordinator(NativeSource(client,stream,start){available(app)},JournalQueue(journal,manager),start,grant)
     }
 }

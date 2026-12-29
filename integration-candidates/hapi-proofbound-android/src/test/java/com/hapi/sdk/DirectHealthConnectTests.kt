@@ -22,15 +22,16 @@ class DirectHealthConnectTests {
         override fun stage(next:String?,rows:List<JSONObject>,removed:List<String>,expired:Boolean){check(waiting==null);waiting=Page(next,rows,removed,expired)}
         override fun deliver(){sends++;if(fail){fail=false;error("fixture offline")}
             val page=checkNotNull(waiting)
-            cursor=if(page.expired)cursor.copy(needsResnapshot=true) else HapiHealthJournal.Cursor(page.next,false)
+            cursor=if(page.expired)cursor.copy(needsResnapshot=true,requiresHistoryReconciliation=true) else HapiHealthJournal.Cursor(page.next,false,cursor.requiresHistoryReconciliation)
             waiting=null
         }
         override fun retire(){retired=true;waiting=null;cursor=HapiHealthJournal.Cursor(null,false)}
     }
     private inner class Source:HapiDirectHealthConnect.Source {
-        var permit=true;var captures=0;var fetches=0;var delta=0;var expiry=false;var revokeOnRead=false;var oversized=false
+        var permit=true;var backgroundPermit=false;var captures=0;var fetches=0;var delta=0;var expiry=false;var revokeOnRead=false;var oversized=false
         val pages=mutableListOf<String?>()
         override suspend fun allowed()=permit
+        override suspend fun backgroundAllowed()=backgroundPermit
         override suspend fun changesToken()="token-"+(++captures)
         override suspend fun snapshot(start:Instant,end:Instant,pageToken:String?):HapiDirectHealthConnect.Snapshot{
             assertEquals(floor,start);assertEquals(now,end)
@@ -75,5 +76,18 @@ class DirectHealthConnectTests {
         source.revokeOnRead=true;assertTrue(runCatching{c.syncOnce()}.isFailure);assertFalse(q.pending());assertEquals(0,q.sends)
         source.revokeOnRead=false;source.permit=true;source.oversized=true
         assertTrue(runCatching{c.syncOnce()}.isFailure);assertNull(q.cursor.nativeToken);assertFalse(q.pending());assertEquals(0,q.sends)
+    }
+
+    @Test fun boundedBackgroundDrainRequiresSeparateGrantAndRechecksIt()=runBlocking{
+        val source=Source();val q=Journal();val c=HapiDirectHealthConnect.Coordinator(source,q,floor,{true},{now})
+        assertTrue(runCatching{c.drain(HapiDirectHealthConnect.Execution.BACKGROUND,1)}.isFailure)
+        assertEquals(0,source.captures);assertEquals(0,q.sends)
+        source.backgroundPermit=true
+        val one=c.drain(HapiDirectHealthConnect.Execution.BACKGROUND,1)
+        assertEquals(1,one.processed);assertTrue(one.needsAnotherInvocation)
+        source.backgroundPermit=false
+        assertTrue(runCatching{c.drain(HapiDirectHealthConnect.Execution.BACKGROUND,2)}.isFailure);assertEquals(1,q.sends)
+        assertEquals(HapiDirectHealthConnect.Result.MORE,c.syncOnce(HapiDirectHealthConnect.Execution.FOREGROUND));assertEquals(2,q.sends)
+        assertTrue(runCatching{c.drain(HapiDirectHealthConnect.Execution.FOREGROUND,0)}.isFailure)
     }
 }

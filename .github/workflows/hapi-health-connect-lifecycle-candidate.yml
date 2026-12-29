@@ -1,0 +1,31 @@
+name: HAPI Health Connect lifecycle and SDK pipeline candidate
+on:
+  push:
+    branches: [candidate/hapi-direct-health-lifecycle-20261228]
+permissions:
+  contents: read
+jobs:
+  test-issuer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - run: yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+      - run: bash android/gradlew -p integration-candidates/hapi-proofbound-android testDebugUnitTest --no-daemon -Pandroid.useAndroidX=true
+      - name: Report fixture counts
+        if: always()
+        run: |
+          python - <<'PY'
+          import glob, xml.etree.ElementTree as ET
+          files=glob.glob('integration-candidates/hapi-proofbound-android/build/test-results/testDebugUnitTest/TEST-*.xml')
+          if not files: raise SystemExit('No test result XML')
+          for path in sorted(files):
+              r=ET.parse(path).getroot()
+              print(r.attrib.get('name'),r.attrib.get('tests'),'tests',r.attrib.get('failures'),'failures',r.attrib.get('errors'),'errors',r.attrib.get('skipped'),'skipped')
+          PY
